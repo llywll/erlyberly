@@ -22,6 +22,81 @@ const message = useMessage()
 const tab = ref('debug')
 const debugTab = ref('trace')
 
+// ---------- 调试页两列布局：最大化/最小化 + 可拖动分隔条（与进程/ETS 面板同款） ----------
+type DbgCol = 'left' | 'right'
+const dbgLayoutEl = ref<HTMLElement | null>(null)
+const dbgLeftPct = ref(Number(localStorage.getItem('eb-debug-left-pct')) || 33)
+const dbgMax = ref<'' | DbgCol>('')
+const dbgMin = ref<Record<DbgCol, boolean>>({ left: false, right: false })
+
+function dbgSavePcts() {
+  localStorage.setItem('eb-debug-left-pct', String(dbgLeftPct.value))
+}
+
+function dbgToggleMax(col: DbgCol) {
+  dbgMax.value = dbgMax.value === col ? '' : col
+  if (dbgMax.value === col) dbgMin.value[col] = false
+}
+
+function dbgToggleMin(col: DbgCol) {
+  if (dbgMax.value === col) dbgMax.value = ''
+  dbgMin.value[col] = !dbgMin.value[col]
+}
+
+function dbgCardStyle(col: DbgCol) {
+  const base: Record<string, string> = { padding: '10px', display: 'flex', flexDirection: 'column', overflow: 'hidden' }
+  if (dbgMax.value === col) {
+    base.flex = '1 1 auto'
+    base.width = '100%'
+  } else if (dbgMin.value[col]) {
+    base.flex = '0 0 40px'
+    base.width = '40px'
+    base.padding = '8px 4px'
+  } else {
+    const w = col === 'left' ? dbgLeftPct.value : 100 - dbgLeftPct.value
+    base.flex = `${w} 1 0%`
+    base.minWidth = col === 'left' ? '300px' : '280px'
+  }
+  return base
+}
+
+function dbgClamp(v: number, lo: number, hi: number) {
+  return Math.max(lo, Math.min(hi, v))
+}
+
+/** 拖动期间只移动 fixed 指示线（零重渲染），松手一次性应用宽度 */
+const dragLineEl = ref<HTMLElement | null>(null)
+const dragLineOn = ref(false)
+let dragBoundary = 0
+
+function dbgStartDrag(e: PointerEvent) {
+  e.preventDefault()
+  const rect = (e.currentTarget as HTMLElement).getBoundingClientRect()
+  dragBoundary = rect.left + rect.width / 2
+  const root = dbgLayoutEl.value!.getBoundingClientRect()
+  const line = dragLineEl.value!
+  line.style.top = root.top + 'px'
+  line.style.height = root.height + 'px'
+  line.style.transform = `translateX(${dragBoundary}px)`
+  dragLineOn.value = true
+
+  const minX = root.left + (root.width * 15) / 100
+  const maxX = root.left + (root.width * 75) / 100
+  const move = (ev: PointerEvent) => {
+    dragBoundary = Math.max(minX, Math.min(maxX, ev.clientX))
+    line.style.transform = `translateX(${dragBoundary}px)`
+  }
+  const up = () => {
+    window.removeEventListener('pointermove', move)
+    window.removeEventListener('pointerup', up)
+    dragLineOn.value = false
+    dbgLeftPct.value = dbgClamp(((dragBoundary - root.left) / root.width) * 100, 15, 75)
+    dbgSavePcts()
+  }
+  window.addEventListener('pointermove', move)
+  window.addEventListener('pointerup', up)
+}
+
 // ---------- Erlang 内存（照搬 TopBarView 饼图 → 改为 Apple 风格条形图） ----------
 const memoryShow = ref(false)
 const memory = ref<Record<string, number>>({})
@@ -126,19 +201,55 @@ onMounted(async () => {
       <n-tabs v-model:value="tab" type="line" style="height: 100%">
         <!-- 调试：左 1/3 模块与函数，右 2/3 跟踪/顺序跟踪 -->
         <n-tab-pane name="debug" tab="调试" display-directive="show:lazy" style="height: 100%; padding: 0">
-          <div style="display: flex; gap: 14px; height: calc(100vh - 175px)">
-            <div class="eb-card" style="width: 33%; min-width: 340px; padding: 14px; display: flex; flex-direction: column">
-              <ModulesPanel />
+          <div ref="dbgLayoutEl" style="display: flex; height: calc(100vh - 175px)">
+            <div v-show="dbgMax === '' || dbgMax === 'left'" class="eb-card" :style="dbgCardStyle('left')">
+              <template v-if="!dbgMin.left">
+                <div class="eb-col-head">
+                  <span>模块与函数</span>
+                  <n-space :size="2" :wrap="false">
+                    <n-button size="tiny" quaternary :title="dbgMax === 'left' ? '还原' : '最大化'" @click="dbgToggleMax('left')">{{ dbgMax === 'left' ? '⤡' : '⤢' }}</n-button>
+                    <n-button size="tiny" quaternary title="最小化" @click="dbgToggleMin('left')">—</n-button>
+                  </n-space>
+                </div>
+                <div style="flex: 1; min-height: 0; display: flex; flex-direction: column">
+                  <ModulesPanel />
+                </div>
+              </template>
+              <div v-else class="eb-col-min">
+                <n-button size="tiny" quaternary title="还原" @click="dbgToggleMin('left')">⤢</n-button>
+                <span class="eb-col-min-title">模块与函数</span>
+              </div>
             </div>
-            <div class="eb-card" style="flex: 1; padding: 14px; display: flex; flex-direction: column; min-width: 0">
-              <n-tabs v-model:value="debugTab" type="line" style="height: 100%">
-                <n-tab-pane name="trace" tab="跟踪" display-directive="show:lazy" style="height: 100%">
-                  <TracePanel />
-                </n-tab-pane>
-                <n-tab-pane name="seqtrace" tab="顺序跟踪" display-directive="show:lazy" style="height: 100%">
-                  <SeqTracePanel />
-                </n-tab-pane>
-              </n-tabs>
+
+            <div
+              v-show="dbgMax === '' && !dbgMin.left && !dbgMin.right"
+              class="eb-splitter"
+              title="拖动调整宽度"
+              @pointerdown="dbgStartDrag($event)"
+            />
+
+            <div v-show="dbgMax === '' || dbgMax === 'right'" class="eb-card" :style="dbgCardStyle('right')">
+              <template v-if="!dbgMin.right">
+                <div class="eb-col-head">
+                  <span>跟踪</span>
+                  <n-space :size="2" :wrap="false">
+                    <n-button size="tiny" quaternary :title="dbgMax === 'right' ? '还原' : '最大化'" @click="dbgToggleMax('right')">{{ dbgMax === 'right' ? '⤡' : '⤢' }}</n-button>
+                    <n-button size="tiny" quaternary title="最小化" @click="dbgToggleMin('right')">—</n-button>
+                  </n-space>
+                </div>
+                <n-tabs v-model:value="debugTab" type="line" style="flex: 1; min-height: 0">
+                  <n-tab-pane name="trace" tab="跟踪" display-directive="show:lazy" style="height: 100%">
+                    <TracePanel />
+                  </n-tab-pane>
+                  <n-tab-pane name="seqtrace" tab="顺序跟踪" display-directive="show:lazy" style="height: 100%">
+                    <SeqTracePanel />
+                  </n-tab-pane>
+                </n-tabs>
+              </template>
+              <div v-else class="eb-col-min">
+                <n-button size="tiny" quaternary title="还原" @click="dbgToggleMin('right')">⤢</n-button>
+                <span class="eb-col-min-title">跟踪</span>
+              </div>
             </div>
           </div>
         </n-tab-pane>
@@ -159,5 +270,6 @@ onMounted(async () => {
         </n-tab-pane>
       </n-tabs>
     </div>
+    <div ref="dragLineEl" v-show="dragLineOn" class="eb-drag-line" />
   </div>
 </template>

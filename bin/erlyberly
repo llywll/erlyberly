@@ -1,0 +1,142 @@
+#!/bin/sh
+set -eu
+
+ROOT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+JAR="$ROOT_DIR/web/server/target/erlyberly-web-0.7.0.jar"
+PID_FILE=${ERLYBERLY_PID_FILE:-"$HOME/.erlyberly-web.pid"}
+LOG_FILE=${ERLYBERLY_LOG_FILE:-"$HOME/.erlyberly-web.log"}
+
+require_jar() {
+    if [ ! -f "$JAR" ]; then
+        echo "JAR not found: $JAR" >&2
+        echo "Run ./mvnw clean package first." >&2
+        return 1
+    fi
+}
+
+require_manageable_jar() {
+    case "$JAR" in
+        *[[:space:]]*)
+            echo "cannot manage service with whitespace in JAR path: $JAR" >&2
+            return 1
+            ;;
+    esac
+}
+
+is_expected_process() {
+    case "${1:-}" in
+        ''|*[!0-9]*) return 1 ;;
+    esac
+    # Reject PID 0, including zero written with leading zeros.
+    case "$1" in
+        *[1-9]*) ;;
+        *) return 1 ;;
+    esac
+    kill -0 "$1" 2>/dev/null || return 1
+    COMMAND_LINE=$(ps -ww -p "$1" -o args=) || return 1
+
+    # ps renders argv without quoting. A whitespace-bearing JAR path cannot
+    # be matched unambiguously, so fail closed instead of guessing.
+    case "$JAR" in
+        *[[:space:]]*) return 1 ;;
+    esac
+    EXECUTABLE=${COMMAND_LINE%% *}
+    # ps may render control characters as backslash escapes (for example a
+    # tab as \011); reject those too because argv boundaries are ambiguous.
+    case "$EXECUTABLE" in
+        *[[:space:]]*|*'\'*) return 1 ;;
+    esac
+    case "${EXECUTABLE##*/}" in
+        java) ;;
+        *) return 1 ;;
+    esac
+    case "$COMMAND_LINE" in
+        "$EXECUTABLE -jar $JAR"|"$EXECUTABLE -jar $JAR "*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+is_running() {
+    [ -f "$PID_FILE" ] || return 1
+    PID=$(cat "$PID_FILE") || return 1
+    is_expected_process "$PID"
+}
+
+start() {
+    require_jar
+    require_manageable_jar
+    if is_running; then
+        echo "erlyberly web service is already running (pid $PID)"
+        return
+    fi
+    nohup java -jar "$JAR" >>"$LOG_FILE" 2>&1 &
+    printf '%s\n' "$!" >"$PID_FILE"
+    echo "started erlyberly web service (pid $(cat "$PID_FILE"))"
+}
+
+stop() {
+    if ! is_running; then
+        echo "erlyberly web service is not running"
+        rm -f "$PID_FILE"
+        return
+    fi
+    if ! is_expected_process "$PID"; then
+        echo "process $PID changed identity; refusing to send SIGTERM" >&2
+        rm -f "$PID_FILE"
+        return 0
+    fi
+    if ! kill "$PID" 2>/dev/null; then
+        echo "could not stop process $PID" >&2
+        return 1
+    fi
+    i=0
+    while kill -0 "$PID" 2>/dev/null && [ "$i" -lt 30 ]; do
+        i=$((i + 1))
+        sleep 1
+    done
+    if kill -0 "$PID" 2>/dev/null; then
+        if is_expected_process "$PID"; then
+            echo "process $PID did not stop; sending SIGKILL" >&2
+            kill -9 "$PID" 2>/dev/null || true
+        else
+            echo "process $PID changed identity; refusing to send SIGKILL" >&2
+        fi
+    fi
+    rm -f "$PID_FILE"
+    echo "stopped erlyberly web service"
+}
+
+status() {
+    if is_running; then
+        echo "running (pid $PID)"
+    else
+        echo "not running"
+        exit 1
+    fi
+}
+
+case "${1:-}" in
+    run)
+        require_jar
+        exec java -jar "$JAR"
+        ;;
+    start)
+        start
+        ;;
+    stop)
+        stop
+        ;;
+    restart)
+        require_jar
+        require_manageable_jar
+        stop
+        start
+        ;;
+    status)
+        status
+        ;;
+    *)
+        echo "Usage: $0 {run|start|stop|restart|status}" >&2
+        exit 2
+        ;;
+esac

@@ -179,6 +179,73 @@ body {
   scrollbar-width: thin;
 }
 
+/* 三列布局：列头 / 最小化竖条 / 可拖动分隔条 */
+.eb-col-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 8px;
+  flex-shrink: 0;
+}
+.eb-col-head > span {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--eb-text-secondary);
+}
+.eb-col-min {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  min-height: 0;
+}
+.eb-col-min-title {
+  writing-mode: vertical-rl;
+  letter-spacing: 3px;
+  font-size: 12px;
+  color: var(--eb-text-secondary);
+  overflow: hidden;
+}
+.eb-splitter {
+  flex: 0 0 7px;
+  cursor: col-resize;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  user-select: none;
+  touch-action: none;
+}
+.eb-splitter::before {
+  content: '';
+  width: 2px;
+  height: 40px;
+  border-radius: 1px;
+  background: var(--eb-hairline);
+  transition: background 0.15s, height 0.15s;
+}
+.eb-splitter:hover::before {
+  background: var(--eb-primary, #0071e3);
+  height: 60px;
+}
+
+/* 术语查看器（TermViewer）高度/宽度约束链：
+   n-tabs 的 pane wrapper 默认随内容长高，会把父卡片撑破，必须钳住 */
+.eb-term-tabs {
+  min-height: 0;
+  min-width: 0;
+}
+.eb-term-tabs .n-tabs-pane-wrapper {
+  min-height: 0;
+  min-width: 0;
+  overflow: hidden;
+}
+.eb-term-tabs .eb-scroll {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
 /* 让 n-tabs 的内容区撑满高度（否则 tab 内 flex-height 表格高度为 0） */
 .n-tabs {
   display: flex;
@@ -191,4 +258,49 @@ body {
 .n-tabs > .n-tabs-pane-wrapper > .n-tab-pane {
   height: 100%;
   box-sizing: border-box;
+}
+
+/* 拖动指示线：拖动期间只动这条线，松手才应用宽度（大表格下避免逐帧重排） */
+.eb-drag-line {
+  position: fixed;
+  left: 0;
+  width: 4px;
+  margin-left: -2px;
+  background: var(--eb-primary, #0071e3);
+  opacity: 0.6;
+  z-index: 1000;
+  pointer-events: none;
+  will-change: transform;
+}
+
+/* 表格省略号气泡：限制最大尺寸，超长值在气泡内滚动，浮层永远不遮挡大块布局 */
+.n-popover:not(.n-popover-transparent) {
+  max-width: 56vw;
+  max-height: 40vh;
+  overflow: auto;
+  word-break: break-all;
+}
+
+/* 可拖拽列宽：表头手柄 */
+.n-data-table-th {
+  position: relative;
+}
+.eb-th-inner {
+  display: flex;
+  align-items: center;
+  width: 100%;
+  min-width: 0;
+  overflow: hidden;
+}
+.eb-col-resizer {
+  position: absolute;
+  right: -2px;
+  top: 0;
+  height: 100%;
+  width: 8px;
+  cursor: col-resize;
+  z-index: 2;
+}
+.eb-col-resizer:hover {
+  background: rgba(0, 113, 227, 0.18);
 }

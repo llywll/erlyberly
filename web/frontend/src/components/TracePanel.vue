@@ -137,10 +137,11 @@ const columns = computed<DataTableColumns<TraceRow>>(() => [
     </n-space>
 
     <n-data-table
+      virtual-scroll
+      flex-height
       :columns="columns"
       :data="filtered"
       :row-class-name="rowClassName"
-      flex-height
       size="small"
       style="flex: 1; min-height: 0"
       @update:sorter="() => {}"

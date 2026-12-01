@@ -18,7 +18,6 @@
 
     <properties>
         <java.version>25</java.version>
-        <javafx.version>21.0.5</javafx.version>
     </properties>
 
     <repositories>
@@ -41,8 +40,18 @@
             <groupId>org.springframework.boot</groupId>
             <artifactId>spring-boot-starter-websocket</artifactId>
         </dependency>
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-test</artifactId>
+            <scope>test</scope>
+        </dependency>
 
-        <!-- 复用主项目 erlyberly 核心源码（add-source 注入），需要以下依赖 -->
+        <!-- core 必须先于直接 jinterface：core 提供自定义 OtpConn/OtpSelfNode 兼容类 -->
+        <dependency>
+            <groupId>com.erlyberly</groupId>
+            <artifactId>erlyberly-core</artifactId>
+            <version>0.7.0</version>
+        </dependency>
         <dependency>
             <groupId>org.ericsson.otp</groupId>
             <artifactId>jinterface</artifactId>
@@ -50,73 +59,33 @@
         </dependency>
         <dependency>
             <groupId>com.github.andytill</groupId>
-            <artifactId>floaty-field</artifactId>
-            <version>1.0.1</version>
-        </dependency>
-        <dependency>
-            <groupId>com.github.andytill</groupId>
             <artifactId>toml4j</artifactId>
             <version>0.6.1</version>
-        </dependency>
-        <dependency>
-            <groupId>de.jensd</groupId>
-            <artifactId>fontawesomefx</artifactId>
-            <version>8.0.10</version>
-        </dependency>
-        <!-- JavaFX：仅为通过编译 + Platform.startup 无窗口 FX 线程（不做任何渲染） -->
-        <dependency>
-            <groupId>org.openjfx</groupId>
-            <artifactId>javafx-base</artifactId>
-            <version>${javafx.version}</version>
-        </dependency>
-        <dependency>
-            <groupId>org.openjfx</groupId>
-            <artifactId>javafx-graphics</artifactId>
-            <version>${javafx.version}</version>
-        </dependency>
-        <dependency>
-            <groupId>org.openjfx</groupId>
-            <artifactId>javafx-controls</artifactId>
-            <version>${javafx.version}</version>
-        </dependency>
-        <dependency>
-            <groupId>org.openjfx</groupId>
-            <artifactId>javafx-fxml</artifactId>
-            <version>${javafx.version}</version>
         </dependency>
     </dependencies>
 
     <build>
         <plugins>
             <plugin>
-                <groupId>org.codehaus.mojo</groupId>
-                <artifactId>build-helper-maven-plugin</artifactId>
-                <version>3.2.0</version>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-enforcer-plugin</artifactId>
+                <version>3.5.0</version>
                 <executions>
                     <execution>
-                        <id>add-root-sources</id>
-                        <phase>generate-sources</phase>
+                        <id>ban-desktop-dependencies</id>
                         <goals>
-                            <goal>add-source</goal>
+                            <goal>enforce</goal>
                         </goals>
                         <configuration>
-                            <sources>
-                                <source>${project.basedir}/../../src/main/java</source>
-                            </sources>
-                        </configuration>
-                    </execution>
-                    <execution>
-                        <id>add-root-resources</id>
-                        <phase>generate-resources</phase>
-                        <goals>
-                            <goal>add-resource</goal>
-                        </goals>
-                        <configuration>
-                            <resources>
-                                <resource>
-                                    <directory>${project.basedir}/../../src/main/resources</directory>
-                                </resource>
-                            </resources>
+                            <rules>
+                                <bannedDependencies>
+                                    <excludes>
+                                        <exclude>org.openjfx:*</exclude>
+                                        <exclude>de.jensd:*</exclude>
+                                        <exclude>com.github.andytill:floaty-field</exclude>
+                                    </excludes>
+                                </bannedDependencies>
+                            </rules>
                         </configuration>
                     </execution>
                 </executions>
@@ -127,4 +96,47 @@
             </plugin>
         </plugins>
     </build>
+
+    <profiles>
+        <profile>
+            <id>standalone</id>
+            <properties>
+                <standalone.jdk.home>${java.home}</standalone.jdk.home>
+            </properties>
+            <build>
+                <plugins>
+                    <plugin>
+                        <groupId>org.codehaus.mojo</groupId>
+                        <artifactId>exec-maven-plugin</artifactId>
+                        <version>3.5.0</version>
+                        <executions>
+                            <execution>
+                                <id>package-standalone</id>
+                                <phase>package</phase>
+                                <goals>
+                                    <goal>exec</goal>
+                                </goals>
+                                <configuration>
+                                    <executable>/bin/sh</executable>
+                                    <arguments>
+                                        <argument>${project.basedir}/../../packaging/macos/package-standalone.sh</argument>
+                                        <argument>--jar</argument>
+                                        <argument>${project.build.directory}/${project.build.finalName}.jar</argument>
+                                        <argument>--version</argument>
+                                        <argument>${project.version}</argument>
+                                        <argument>--jdk-home</argument>
+                                        <argument>${standalone.jdk.home}</argument>
+                                        <argument>--erlang-home</argument>
+                                        <argument>${erlang.home}</argument>
+                                        <argument>--output</argument>
+                                        <argument>${project.build.directory}/erlyberly-${project.version}-macos-x86_64-standalone.zip</argument>
+                                    </arguments>
+                                </configuration>
+                            </execution>
+                        </executions>
+                    </plugin>
+                </plugins>
+            </build>
+        </profile>
+    </profiles>
 </project>

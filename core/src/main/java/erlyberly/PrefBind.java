@@ -1,0 +1,138 @@
+/**
+ * erlyberly, erlang trace debugger
+ * Copyright (C) 2016 Andy Till
+ *
+ * This program is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with this program. If not, see <http://www.gnu.org/licenses/>.
+ */
+package erlyberly;
+
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
+import java.io.IOException;
+import java.util.Map;
+import java.util.Timer;
+import java.util.TimerTask;
+import java.util.concurrent.ConcurrentHashMap;
+
+import com.moandjiezana.toml.Toml;
+import com.moandjiezana.toml.TomlWriter;
+
+/**
+ * Loads configuration from the user's config file and auto-stores changes.
+ */
+public class PrefBind {
+
+    private static final long WRITE_TO_DISK_DELAY = 500L;
+
+    private static final boolean IS_DAEMON = true;
+    private static Timer timer = new Timer(IS_DAEMON);
+
+    static {
+        timer.scheduleAtFixedRate(new TimerTask() {
+            @Override
+            public void run() {
+                synchronized (AWAIT_STORE_LOCK) {
+                    if(!awaitingStore)
+                        return;
+                    awaitingStore = false;
+                }
+                store();
+            }}, WRITE_TO_DISK_DELAY, WRITE_TO_DISK_DELAY);
+    }
+
+    private static Map<String, Object> props = new ConcurrentHashMap<>();
+
+    private static File erlyberlyConfig;
+
+    private static final Object AWAIT_STORE_LOCK = new Object();
+    private static boolean awaitingStore;
+
+    private PrefBind() {}
+
+    static void store() {
+        try {
+            //props.store(new FileOutputStream(erlyberlyConfig), " erlyberly at https://github.com/andytill/erlyberly");
+            new TomlWriter().write(props, new FileOutputStream(erlyberlyConfig));
+        }
+        catch (IOException e) {
+            e.printStackTrace();
+        }
+        catch (ExceptionInInitializerError | NullPointerException e) {
+            // toml4j 库在较新 JDK 上因 Package.getSpecificationVersion() 返回 null 而崩溃
+            // 降级使用 java.util.Properties 写入
+            try {
+                java.util.Properties p = new java.util.Properties();
+                for (Map.Entry<String, Object> entry : props.entrySet()) {
+                    p.setProperty(entry.getKey(), String.valueOf(entry.getValue()));
+                }
+                p.store(new FileOutputStream(erlyberlyConfig), "erlyberly config");
+            } catch (IOException ioe) {
+                ioe.printStackTrace();
+            }
+        }
+    }
+
+    public static void setup() throws IOException {
+        String home = System.getProperty("user.home");
+
+        File homeDir = new File(home);
+
+        File dotConfigDir = new File(homeDir, ".config");
+
+        if(dotConfigDir.exists()) {
+            homeDir = dotConfigDir;
+        }
+
+        erlyberlyConfig = new File(homeDir, ".erlyberly2");
+        erlyberlyConfig.createNewFile();
+
+        Toml toml;
+        toml = new Toml();
+        toml.read(new FileInputStream(erlyberlyConfig));
+        props = new ConcurrentHashMap<>(toml.getKeyValues());
+    }
+
+    public static Object get(Object key) {
+        return props.get(key);
+    }
+
+    public static Object getOrDefault(String key, Object theDefault) {
+        return props.getOrDefault(key, theDefault);
+    }
+
+    public static double getOrDefaultDouble(String key, Double theDefault) {
+        return Double.parseDouble(PrefBind.getOrDefault(key, theDefault).toString());
+    }
+
+    public static boolean getOrDefaultBoolean(String key, boolean theDefault) {
+        return Boolean.parseBoolean(PrefBind.getOrDefault(key, theDefault).toString());
+    }
+
+    public static void set(String propName, Object newValue) {
+        props.put(propName, newValue);
+        synchronized (AWAIT_STORE_LOCK) {
+            awaitingStore = true;
+        }
+    }
+
+    /**
+     * The maximum number of traces that can be queued in the trace
+     * proccesses queue before tracing is suspended on the node.
+     */
+    public static int getMaxTraceQueueLengthConfig() {
+        Number maxTraceQueueLength = (Number)getOrDefault("maxTraceQueueLength", 1000);
+        return maxTraceQueueLength.intValue();
+    }
+}

@@ -7,6 +7,7 @@ import com.erlyberly.web.util.OtpJson;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
 
+import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 
@@ -44,7 +45,14 @@ public class ApiController {
 
     @PostMapping("/connect")
     public Map<String, Object> connect(@RequestBody ConnectRequest req) throws Exception {
-        node().connect(req.localNodeName(), req.remoteNodeName(), req.cookie() == null ? "" : req.cookie());
+        String local = req.localNodeName() == null ? "" : req.localNodeName();
+        String remote = req.remoteNodeName() == null ? "" : req.remoteNodeName();
+        String cookie = req.cookie() == null ? "" : req.cookie();
+        // 原样打印收到的参数（含长度和码点），用于排查前端传入的不可见字符/字段错位
+        System.out.println("[connect] local='" + local + "' (len=" + local.length() + ") remote='" + remote
+                + "' (len=" + remote.length() + ", chars=" + Arrays.toString(remote.chars().toArray())
+                + ") cookieLen=" + cookie.length());
+        node().connect(local.trim(), remote.trim(), cookie.trim());
         return node().status();
     }
 

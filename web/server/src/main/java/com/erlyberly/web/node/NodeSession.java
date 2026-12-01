@@ -16,7 +16,9 @@ import erlyberly.ModFunc;
 import erlyberly.ProcInfo;
 import erlyberly.TraceLog;
 import com.erlyberly.web.util.OtpJson;
+import erlyberly.node.AppProcs;
 import erlyberly.node.NodeAPI;
+import erlyberly.node.NodeState;
 
 import java.util.function.BiConsumer;
 
@@ -26,11 +28,16 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ConcurrentLinkedDeque;
 import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.RejectedExecutionHandler;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * 一个连接会话：持有独立的 NodeAPI 实例，事件通过 broadcaster 按会话推送（支持多开）。
@@ -42,8 +49,13 @@ public class NodeSession {
     /** (type, data) → SessionManager 按会话路由到对应 WebSocket 连接 */
     private final BiConsumer<String, Object> broadcaster;
     private final ScheduledExecutorService scheduler;
+    private final ThreadPoolExecutor outbound;
+    private final AtomicLong outboundDroppedEvents = new AtomicLong();
+    private final AtomicLong outboundFailures = new AtomicLong();
+    private final Object lifecycleLock = new Object();
+    private volatile boolean closed;
 
-    /** trace 日志推送队列（FX 线程产生，定时批量刷出） */
+    /** trace 日志推送队列（由 NodeAPI 回调产生，定时批量刷出） */
     private final ConcurrentLinkedDeque<Map<String, Object>> traceQueue = new ConcurrentLinkedDeque<>();
     /** 环形缓冲（按 instanceNum 去重，保持插入序），保存最近 trace 日志供 REST 拉取 */
     private final LinkedHashMap<Long, Map<String, Object>> traceBuffer = new LinkedHashMap<>();
@@ -59,14 +71,25 @@ public class NodeSession {
     private final Object traceLock = new Object();
 
     public NodeSession(String sessionId, BiConsumer<String, Object> broadcaster) {
+        this(sessionId, broadcaster, new NodeAPI());
+    }
+
+    NodeSession(String sessionId, BiConsumer<String, Object> broadcaster, NodeAPI nodeAPI) {
         this.sessionId = sessionId;
         this.broadcaster = broadcaster;
-        this.nodeAPI = new NodeAPI();
+        this.nodeAPI = nodeAPI;
         this.scheduler = Executors.newScheduledThreadPool(3, r -> {
             Thread t = new Thread(r, "erlyberly-web-" + sessionId + "-" + r.hashCode());
             t.setDaemon(true);
             return t;
         });
+        RejectedExecutionHandler discardNewest = (task, executor) -> outboundDroppedEvents.incrementAndGet();
+        this.outbound = new ThreadPoolExecutor(1, 1, 0, TimeUnit.MILLISECONDS,
+                new ArrayBlockingQueue<>(1000), r -> {
+                    Thread t = new Thread(r, "erlyberly-web-out-" + sessionId);
+                    t.setDaemon(true);
+                    return t;
+                }, discardNewest);
         init();
     }
 
@@ -76,30 +99,21 @@ public class NodeSession {
 
     public void init() {
         // 连接状态变化 → status 事件
-        nodeAPI.connectedProperty().addListener((o, ov, nv) -> publishStatus());
-        nodeAPI.xrefStartedProperty().addListener((o, ov, nv) -> publishStatus());
-        nodeAPI.suspendedProperty().addListener((o, ov, nv) -> publishStatus());
+        nodeAPI.addStateListener(state -> publishStatus());
 
         // 崩溃报告 → crash_report 事件
-        nodeAPI.getCrashReports().addListener((javafx.collections.ListChangeListener<OtpErlangObject>) change -> {
-            while (change.next()) {
-                for (OtpErlangObject obj : change.getAddedSubList()) {
-                    Map<String, Object> dto = crashReportDto(new CrashReport(obj));
-                    broadcaster.accept("crash_report", dto);
-                }
-            }
+        nodeAPI.setCrashReportListener(obj -> {
+            Map<String, Object> dto = crashReportDto(new CrashReport(obj));
+            publish("crash_report", dto);
         });
 
         // 模块重载 → module_loaded 事件
-        nodeAPI.setModuleLoadedCallback(tuple -> broadcaster.accept("module_loaded", moduleLoadedDto(tuple)));
+        nodeAPI.setModuleLoadedCallback(tuple -> publish("module_loaded", moduleLoadedDto(tuple)));
 
         // trace 日志回调 → 队列，由定时器批量推送
         nodeAPI.setTraceLogCallback(this::enqueueTrace);
-        // 调用完成（return/exception）事件也推一份（照搬桌面版属性联动）。
-        // complete() 通过 Platform.runLater 异步设置标志，这里也排到 FX 线程队列之后，
-        // 保证快照时 complete/summary 已更新。
-        nodeAPI.setTraceCompletionListener(log ->
-                javafx.application.Platform.runLater(() -> enqueueTrace(log)));
+        // 调用完成（return/exception）事件也推一份；complete() 已同步更新快照。
+        nodeAPI.setTraceCompletionListener(this::enqueueTrace);
 
         // trace 日志批量刷送（150ms）
         scheduler.scheduleWithFixedDelay(this::flushTraces, 150, 150, TimeUnit.MILLISECONDS);
@@ -109,70 +123,119 @@ public class NodeSession {
     }
 
     public void shutdown() {
-        scheduler.shutdownNow();
-        try {
-            shellStop();
-        } catch (Exception ignored) {
-        }
-        try {
-            nodeAPI.disconnect();
-        } catch (Exception ignored) {
+        synchronized (lifecycleLock) {
+            if (closed) {
+                return;
+            }
+            closed = true;
+            scheduler.shutdownNow();
+            try {
+                shellStop();
+            } catch (Exception ignored) {
+            }
+            try {
+                nodeAPI.disconnect();
+            } catch (Exception ignored) {
+            }
+            try {
+                nodeAPI.close();
+            } finally {
+                outbound.shutdownNow();
+            }
         }
     }
 
     // ---------- 连接管理 ----------
 
-    public synchronized void connect(String localNodeName, String remoteNodeName, String cookie) throws Exception {
-        nodeAPI.connectionInfo(localNodeName, remoteNodeName, cookie);
-        nodeAPI.manualConnect();
-        // 连接成功后重挂之前的跟踪（照搬 reapplyTraces）
-        synchronized (traceLock) {
-            for (Map<String, Object> mf : activeTraces) {
-                try {
-                    nodeAPI.startTrace(toModFunc(mf), maxTraceQueueLength());
-                } catch (Exception e) {
-                    broadcaster.accept("trace_error", e.getMessage());
+    public void connect(String localNodeName, String remoteNodeName, String cookie) throws Exception {
+        synchronized (lifecycleLock) {
+            ensureOpen();
+            nodeAPI.connectionInfo(localNodeName, remoteNodeName, cookie);
+            nodeAPI.manualConnect();
+            // 连接成功后重挂之前的跟踪（照搬 reapplyTraces）
+            synchronized (traceLock) {
+                for (Map<String, Object> mf : activeTraces) {
+                    try {
+                        nodeAPI.startTrace(toModFunc(mf), maxTraceQueueLength());
+                    } catch (Exception e) {
+                        publish("trace_error", e.getMessage());
+                    }
                 }
             }
+            // 进程列表不默认轮询（用户在进程页手动开启）
+            // 连接时重启中转 shell（目标节点可能重启过，旧 shell 已失效）
+            try {
+                shellStop();
+                shellStart();
+            } catch (Exception e) {
+                System.out.println("[shell] 自动启动失败: " + e.getMessage());
+            }
+            publishStatus();
         }
-        // 进程列表不默认轮询（用户在进程页手动开启）
-        // 连接时重启中转 shell（目标节点可能重启过，旧 shell 已失效）
-        try {
-            shellStop();
-            shellStart();
-        } catch (Exception e) {
-            System.out.println("[shell] 自动启动失败: " + e.getMessage());
-        }
-        publishStatus();
     }
 
-    public synchronized void disconnect() {
-        shellStop();
-        try {
-            nodeAPI.manuallyDisconnect();
-        } catch (Exception e) {
-            // 照搬原实现：手动断开时的关闭异常可以忽略
+    public void disconnect() {
+        synchronized (lifecycleLock) {
+            if (closed) {
+                return;
+            }
+            shellStop();
+            traceQueue.clear();
+            try {
+                nodeAPI.manuallyDisconnect();
+            } catch (Exception e) {
+                // 照搬原实现：手动断开时的关闭异常可以忽略
+            }
+            nodeAPI.disconnect();
+            publishStatus();
         }
-        nodeAPI.disconnect();
-        publishStatus();
+    }
+
+    private void ensureOpen() {
+        if (closed) {
+            throw new IllegalStateException("NodeSession is closed");
+        }
+    }
+
+    private void publish(String type, Object data) {
+        if (closed) {
+            return;
+        }
+        try {
+            outbound.execute(() -> {
+                if (closed) {
+                    return;
+                }
+                try {
+                    broadcaster.accept(type, data);
+                } catch (RuntimeException e) {
+                    outboundFailures.incrementAndGet();
+                }
+            });
+        } catch (RejectedExecutionException e) {
+            if (!closed) {
+                throw e;
+            }
+        }
     }
 
     public Map<String, Object> status() {
+        NodeState state = nodeAPI.state();
         Map<String, Object> m = new LinkedHashMap<>();
-        m.put("connected", nodeAPI.isConnected());
-        m.put("summary", nodeAPI.summaryProperty().getValue());
-        m.put("suspended", nodeAPI.suspendedProperty().get());
-        m.put("xrefStarted", nodeAPI.xrefStartedProperty().get());
-        m.put("manuallyDisconnected", nodeAPI.manuallyDisconnected());
-        m.put("remoteNode", nodeAPI.getRemoteNodeName());
-        erlyberly.node.AppProcs procs = nodeAPI.appProcsProperty().get();
+        m.put("connected", state.connected());
+        m.put("summary", state.summary());
+        m.put("suspended", state.suspended());
+        m.put("xrefStarted", state.xrefStarted());
+        m.put("manuallyDisconnected", state.manuallyDisconnected());
+        m.put("remoteNode", state.remoteNodeName());
+        AppProcs procs = state.appProcs();
         m.put("processCount", procs != null ? procs.getProcCount() : 0);
         m.put("procUpdateTime", procs != null ? procs.getDateTime().toString() : null);
         return m;
     }
 
     private void publishStatus() {
-        broadcaster.accept("status", status());
+        publish("status", status());
     }
 
     // ---------- 进程 ----------
@@ -205,7 +268,7 @@ public class NodeSession {
             data.put("processes", procs);
             data.put("count", procs.size());
             data.put("time", LocalDateTime.now().toString());
-            broadcaster.accept("processes", data);
+            publish("processes", data);
         } catch (Exception e) {
             // 探活/重连期间可能失败，静默跳过
         }
@@ -380,7 +443,7 @@ public class NodeSession {
                 traceBuffer.remove(firstKey);
             }
         }
-        broadcaster.accept("trace_logs", batch);
+        publish("trace_logs", batch);
     }
 
     public List<Map<String, Object>> traceBuffer() {
@@ -393,7 +456,7 @@ public class NodeSession {
         synchronized (traceBufferLock) {
             traceBuffer.clear();
         }
-        broadcaster.accept("trace_cleared", null);
+        publish("trace_cleared", null);
     }
 
     private Map<String, Object> traceDto(TraceLog log) {
@@ -568,7 +631,7 @@ public class NodeSession {
     }
 
     public void clearCrashReports() {
-        nodeAPI.getCrashReports().clear();
+        nodeAPI.clearCrashReports();
     }
 
     private Map<String, Object> crashReportDto(CrashReport cr) {
@@ -603,11 +666,11 @@ public class NodeSession {
 
     public synchronized boolean toggleSuspended() throws Exception {
         nodeAPI.toggleSuspended();
-        return nodeAPI.suspendedProperty().get();
+        return nodeAPI.isSuspended();
     }
 
     public boolean isSuspended() {
-        return nodeAPI.suspendedProperty().get();
+        return nodeAPI.isSuspended();
     }
 
     // ---------- Erlang 控制台（pty + erl -remsh 真终端：web 转发 IO，remsh 客户端连目标节点） ----------
@@ -623,7 +686,14 @@ public class NodeSession {
     private static final int SHELL_REPLAY_MAX = 64 * 1024;
 
     /** 启动 pty remsh 控制台（真实 shell 在 remsh 客户端进程内，经 pty 转发浏览器 IO） */
-    public synchronized Map<String, Object> shellStart() throws Exception {
+    public Map<String, Object> shellStart() throws Exception {
+        synchronized (lifecycleLock) {
+            ensureOpen();
+            return startShell();
+        }
+    }
+
+    private Map<String, Object> startShell() throws Exception {
         if (!nodeAPI.isConnected()) {
             throw new Exception("未连接节点");
         }
@@ -677,7 +747,7 @@ public class NodeSession {
         shellProcRunning = true;
 
         // 本机 -name 交互节点 user_drv 启动极慢（banner 可达 30~40 秒），提前告知前端
-        broadcaster.accept("shell_out", "— 正在启动 remsh 真终端（本机交互节点启动较慢，提示符出现约需 30~40 秒）—\n");
+        publish("shell_out", "— 正在启动 remsh 真终端（本机交互节点启动较慢，提示符出现约需 30~40 秒）—\n");
 
         Thread outT = new Thread(() -> readShellStream(shellProc.getInputStream()), "shellout-" + sessionId);
         outT.setDaemon(true);
@@ -736,7 +806,13 @@ public class NodeSession {
         }
     }
 
-    public synchronized void shellStop() {
+    public void shellStop() {
+        synchronized (lifecycleLock) {
+            stopShell();
+        }
+    }
+
+    private void stopShell() {
         shellProcRunning = false;
         try {
             if (shellStdin != null) {
@@ -759,7 +835,7 @@ public class NodeSession {
             shellProcTag = null;
         }
         shellStdin = null;
-        broadcaster.accept("shell_exit", Map.of("reason", "stopped"));
+        publish("shell_exit", Map.of("reason", "stopped"));
     }
 
     /** shell 输出流 → shell_out 事件 + 回放缓冲。按原始块推送（xterm 直通）：行缓冲会吃掉逐键回显，严禁按行攒 */
@@ -774,7 +850,7 @@ public class NodeSession {
         }
         if (shellProcRunning) {
             shellProcRunning = false;
-            broadcaster.accept("shell_exit", Map.of("reason", "remsh client exited"));
+            publish("shell_exit", Map.of("reason", "remsh client exited"));
         }
     }
 
@@ -785,7 +861,7 @@ public class NodeSession {
                 shellReplay.delete(0, shellReplay.length() - SHELL_REPLAY_MAX);
             }
         }
-        broadcaster.accept("shell_out", text);
+        publish("shell_out", text);
     }
 
     // ---------- 配置 ----------

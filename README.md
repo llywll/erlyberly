@@ -1,32 +1,113 @@
 **erlyberly 正在寻找贡献者，特别是如果你愿意编写 Java 代码。请查看问题列表或通过 https://twitter.com/erlyberlytips 联系我。**
 
 ---
-## 个人修改：
-### 0.汉化
-### 1.新增进程字典查看
-### 2.新增ets查看
-### 3.新增进程发送消息
-### 4.目前问题：
-####     5.1调试需要开启javafx环境，原项目java版本很老，新版本java不在集成javafx,
-调试方法：
-```mvn
-mvn clean compile javafx:run
+## Web 服务运行
+
+erlyberly 当前以无 GUI 的 Web 服务运行，不需要 JavaFX 或显示环境。
+
+### 构建
+
+构建 JAR 需要 JDK 25 和 Maven Wrapper；只有重新构建或验收前端时才需要 Node.js。连接 Erlang 节点和网页终端需要本机安装 Erlang/OTP。
+
+#### 使用已有前端资源构建 JAR
+
+前端源码未改动时，直接执行：
+
+```bash
+./mvnw clean package
 ```
-####     4.2 jinterface版本原项目很老，我找了新的jinterface引用，放在了lib下, 一共三个 对应 OTP 25以下 OTP 26 以及 OTP 27 
-####     本地包安装：
-```mvn
-mvn install:install-file  -Dfile=lib\OtpErlang-otp25-java21-1.13.2.jar -DgroupId=org.ericsson.otp -DartifactId=jinterface -Dversion=1.13.2 -Dpackaging=jar  -DgeneratePom=true
+
+Maven 只会把 `web/server/src/main/resources/static` 中的已有资源打入 JAR，不要求安装 Node.js，也不会构建前端。
+
+#### 可选：前端验收构建
+
+```bash
+npm --prefix web/frontend run build
 ```
-安装后，在pom.xml中进行本地包引用 修改版本已对应目标节点版本
-```xml
-<dependency>
-    <groupId>org.ericsson.otp</groupId>
-    <artifactId>jinterface</artifactId>
-    <version>version</version>
-</dependency>
+
+该命令的输出仅为 `web/frontend/dist`，不会更新 `web/server/src/main/resources/static`，也不会更新已经生成的 JAR。仅交换 npm 与 Maven 命令的顺序同样不会把前端产物打入 JAR。
+
+#### 修改前端后构建 JAR
+
+先构建前端，再将 `dist` 完整同步到 Maven 使用的 static 目录，最后打包。同步必须包括 `index.html`、`assets` 等全部产物，并删除 static 中不再存在的旧资源；例如：
+
+```bash
+npm --prefix web/frontend run build
+rsync -a --delete web/frontend/dist/ web/server/src/main/resources/static/
+./mvnw clean package
 ```
-#### 打包还没搞 ^_^
-#### 不过除了mvn开启javafx，jar包运行时需要调整java vm的参数使其携带javafx组件方可正常运行
+
+只有完成同步后的 Maven 打包才会把修改后的前端资源放入 JAR。
+
+### 运行
+
+运行该 JAR 需要 JDK 25 或更高版本。
+
+```bash
+java -jar web/server/target/erlyberly-web-0.7.0.jar
+```
+
+或使用服务脚本：
+
+```bash
+bin/erlyberly run       # 前台运行
+bin/erlyberly start     # 后台运行
+bin/erlyberly status    # 查看状态
+bin/erlyberly stop      # 停止
+bin/erlyberly restart   # 重启
+```
+
+默认端口为 `8080`，可通过 Spring Boot 参数覆盖：
+
+```bash
+java -jar web/server/target/erlyberly-web-0.7.0.jar --server.port=9090
+```
+
+浏览器访问 `http://localhost:8080`。网页内保留 Erlang `remsh` 终端。
+
+### macOS 零外部依赖独立包
+
+该独立包仅支持 **macOS x86_64**。包内包含完整 JDK 25、Erlang/OTP、erlyberly JAR 和一键启动脚本；运行它的目标机器无需预装 Java 或 Erlang。构建机器仍需要 JDK 25、已有的 Erlang/OTP 和 macOS 自带工具，不需要 Node.js。
+
+#### 构建
+
+在项目根目录执行（`-Derlang.home` 必须指向已有 Erlang/OTP 安装目录，即包含 `bin/erl` 和 `lib/erlang` 的目录）：
+
+```bash
+JAVA_HOME=/path/to/jdk-25 ./mvnw -Pstandalone \
+  -Derlang.home=/path/to/erlang-otp clean package
+```
+
+`standalone` 默认不激活；普通 `./mvnw clean package` 不会生成独立包。成功后唯一的新增产物为：
+
+```text
+web/server/target/erlyberly-0.7.0-macos-x86_64-standalone.zip
+```
+
+#### 运行
+
+将 ZIP 解压到可读写的本地目录，保留整个目录结构，双击其中的 **`启动 erlyberly.command`**。脚本使用包内运行时启动服务，就绪后自动打开浏览器；Terminal 窗口保持显示日志，按 **Ctrl-C** 停止服务。
+
+默认地址为 `http://127.0.0.1:8080`。可更改端口或禁止自动打开浏览器：
+
+```bash
+ERLYBERLY_PORT=9090 "/path/to/erlyberly-0.7.0-macos-x86_64/启动 erlyberly.command"
+ERLYBERLY_NO_BROWSER=1 "/path/to/erlyberly-0.7.0-macos-x86_64/启动 erlyberly.command"
+```
+
+启动器不会回退到宿主 Java 或 Erlang，因此修改系统 `PATH`、`JAVA_HOME` 不会影响包内运行时。网页连接、跟踪、WebSocket `remsh` 与配置方式均与普通 Web 服务一致，偏好配置仍位于 `~/.config/.erlyberly2`；包内不包含目标节点的 cookie 或业务配置。
+
+#### 分发提示与许可证
+
+首发独立包**未签名、未公证**。如果 macOS Gatekeeper 阻止首次打开，请先确认 ZIP 来源可信；如系统允许，可在启动脚本上右键选择“打开”，或在系统设置中按提示允许该脚本。不要关闭系统级安全检查，也不要随意移除来历不明文件的隔离属性。
+
+运行时许可证随包保留：
+
+- JDK：`runtime/jdk/legal/<module>/LICENSE`
+- Erlang/OTP：`runtime/erlang/lib/erlang/COPYRIGHT`
+
+分发 ZIP 时请保留整个目录、启动脚本权限、符号链接与许可证文件。
+
 # erlyberly
 
 [![构建状态](https://travis-ci.org/andytill/erlyberly.svg?branch=master)](https://travis-ci.org/andytill/erlyberly)
@@ -35,23 +116,15 @@ mvn install:install-file  -Dfile=lib\OtpErlang-otp25-java21-1.13.2.jar -DgroupId
 
 如果你正在使用 `io:format/2` 或 lager 进行调试，那么 erlyberly 可以节省你的时间。追踪无需修改代码或重新编译即可查看函数调用和结果。**erlyberly** 通过在模块重新加载或节点重启时重新应用追踪，使调试更加顺畅。
 
-### 快速入门
+### 连接 Erlang 节点
 
-从零开始到成为 erlyberly 用户的一行命令。你需要在路径上安装 erlc（Erlang 编译器）和 **JDK 8u20** 或更高版本才能运行 erlyberly，从[这里](http://www.oracle.com/technetwork/java/javase/downloads/jdk8-downloads-2133151.html)下载，某些操作系统的命令行 Java 安装说明见[这里](https://github.com/andytill/erlyberly/wiki/Java-install)。更多编译说明在 [wiki 页面](https://github.com/andytill/erlyberly/wiki/Compiling)中。
+启动服务后，在浏览器中打开 `http://localhost:8080`，填写目标节点的完整节点名与 cookie 后连接。目标节点需要安装 Erlang/OTP，并确保 `runtime_tools` 应用可用；网页终端使用 Erlang `remsh` 连接同一节点。
 
-```
-git clone https://github.com/andytill/erlyberly.git && cd erlyberly && ./mvnw clean compile install assembly:single && java -jar target/*runnable.jar
- ```
-如果你已经有 erlyberly 并想更新以获取最新功能，请在 erlyberly 项目目录中运行以下命令。
+如果无法构建或连接，请提交问题并注明操作系统、Java 版本和 Erlang 版本。
 
-```
-git pull origin && ./mvnw clean compile install assembly:single && java -jar target/*runnable.jar
-```
-要创建开发环境，请按照 [wiki 中的三个步骤](https://github.com/andytill/erlyberly/wiki/Dev-Environment)进行操作。
+### 历史桌面版功能和使用方法（不适用于当前 Web UI）
 
-如果无法构建，请提出问题，包括操作系统、Java 版本和 Erlang 版本。
-
-### 功能和使用方法
+以下功能说明和截图保留自历史 JavaFX 桌面版。文中的双击、右键、按钮及快捷键均不是当前 Web 页面的操作方式；当前界面以浏览器中实际提供的控件为准。
 
 ##### 在函数上设置追踪
 
@@ -171,9 +244,9 @@ erlyberly 显示的源代码是从 beam 文件反编译而来的，而不是实�
 
 已在 OSX、Linux Ubuntu、RHEL 和 CentOS 上测试。
 
-### 快捷键
+### 历史桌面版快捷键（不适用于当前 Web UI）
 
-在 OSX 上，所有快捷键使用 `cmd` 而不是 `ctrl`。
+以下按键说明仅适用于历史桌面版；在 OSX 上，历史桌面版使用 `cmd` 代替 `ctrl`。它们不是当前 Web 页面的快捷键。
 
 |      按键      |                                           动作                                           |
 | -------------- | :----------------------------------------------------------------------------------------: |
@@ -198,9 +271,6 @@ erlyberly 必须在机器上运行 epmd，因为它正在运行。否则它将�
 解决方法是指定主机名或使用 `-sname`。
 
     erl -name mynode@localhost
-
-##### 无法启动，抛出 `NoSuchMethodException`
-当安装了 Java 版本 8 但更新版本低于 20 时会发生这种情况。请更新你的 Java 版本。参见问题 [#39](https://github.com/andytill/erlyberly/issues/39)。
 
 ### 路线图
 

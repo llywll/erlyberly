@@ -67,9 +67,10 @@ function openDetail(row: any) {
 
     <n-data-table
       v-if="logs.length"
+      virtual-scroll
+      flex-height
       :columns="columns"
       :data="logs"
-      flex-height
       style="flex: 1; min-height: 0"
       size="small"
       :row-props="(row: any) => ({

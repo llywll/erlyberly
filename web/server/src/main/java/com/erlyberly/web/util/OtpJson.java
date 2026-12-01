@@ -1,8 +1,8 @@
 package com.erlyberly.web.util;
 
 import com.ericsson.otp.erlang.*;
-import erlyberly.ErlyBerly;
 import erlyberly.format.TermFormatter;
+import erlyberly.format.TermFormatterRegistry;
 
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -19,7 +19,7 @@ public final class OtpJson {
     }
 
     public static TermFormatter fmt() {
-        return ErlyBerly.getTermFormatter();
+        return TermFormatterRegistry.get();
     }
 
     public static Map<String, Object> toJson(OtpErlangObject o) {

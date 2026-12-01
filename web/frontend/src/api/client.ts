@@ -116,10 +116,11 @@ export const sessionFlags = {
   autoConnectRan: false
 }
 
-/** 照搬 BasicSearch 语义：`a|b` 多条件、`!x` 排除，全部子串匹配 */
-export function basicSearch(text: string, target: string | null | undefined): boolean {
+/** 照搬 BasicSearch 语义：`a|b` 多条件、`!x` 排除，全部子串匹配。
+ * target 可能是数字/布尔（OtpJson 对整数浮点直接放 Long/Double），必须强转字符串，否则 .includes 抛异常导致页面白屏 */
+export function basicSearch(text: string, target: string | number | boolean | null | undefined): boolean {
   if (!text) return true
-  const t = target ?? ''
+  const t = target == null ? '' : String(target)
   let includes = false
   let found = false
   for (const term of text.split('|')) {
