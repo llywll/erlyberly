@@ -23,6 +23,15 @@ public class WsBroker extends TextWebSocketHandler {
 
     private final ConcurrentHashMap<WebSocketSession, String> sessionNodeMap = new ConcurrentHashMap<>();
 
+    /** 连接生命周期回调（由 SessionManager 注册：用于死会话延迟回收） */
+    public interface ConnectionListener {
+        void onConnect(String sid);
+
+        void onDisconnect(String sid);
+    }
+
+    private volatile ConnectionListener connectionListener;
+
     /** 客户端 → 会话 的输入路由（由 SessionManager 注册：把 shell_in 写入对应 NodeSession 的 pty） */
     private volatile java.util.function.BiConsumer<String, String> shellInputRouter;
 
@@ -30,9 +39,23 @@ public class WsBroker extends TextWebSocketHandler {
         this.shellInputRouter = router;
     }
 
+    public void setConnectionListener(ConnectionListener listener) {
+        this.connectionListener = listener;
+    }
+
+    /** 该会话当前是否有活跃的 WebSocket 连接（仅看当前连接，不做过期推断） */
+    public boolean hasLiveConnection(String nodeSessionId) {
+        return sessionNodeMap.values().stream().anyMatch(sid -> sid.equals(nodeSessionId));
+    }
+
     @Override
     public void afterConnectionEstablished(WebSocketSession session) {
-        sessionNodeMap.put(session, nodeSessionIdOf(session));
+        String sid = nodeSessionIdOf(session);
+        sessionNodeMap.put(session, sid);
+        ConnectionListener listener = connectionListener;
+        if (listener != null) {
+            listener.onConnect(sid);
+        }
     }
 
     @Override
@@ -53,7 +76,11 @@ public class WsBroker extends TextWebSocketHandler {
 
     @Override
     public void afterConnectionClosed(WebSocketSession session, org.springframework.web.socket.CloseStatus status) {
-        sessionNodeMap.remove(session);
+        String sid = sessionNodeMap.remove(session);
+        ConnectionListener listener = connectionListener;
+        if (sid != null && listener != null) {
+            listener.onDisconnect(sid);
+        }
     }
 
     public static String nodeSessionIdOf(WebSocketSession session) {

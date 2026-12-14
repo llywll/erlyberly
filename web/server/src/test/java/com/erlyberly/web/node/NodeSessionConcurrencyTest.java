@@ -75,7 +75,7 @@ class NodeSessionConcurrencyTest {
 
         session.shutdown();
 
-        verify(nodeAPI).disconnect();
+        verify(nodeAPI).manuallyDisconnect(org.mockito.ArgumentMatchers.anyBoolean());
         verify(nodeAPI).close();
         assertTrue(scheduler(session).isShutdown());
         assertTrue(outbound(session).isShutdown());
@@ -164,7 +164,7 @@ class NodeSessionConcurrencyTest {
             order.verify(nodeAPI).manualConnect();
             order.verify(session).shellStart();
             order.verify(session).shellStop();
-            order.verify(nodeAPI).disconnect();
+            order.verify(nodeAPI).manuallyDisconnect(org.mockito.ArgumentMatchers.anyBoolean());
             order.verify(nodeAPI).close();
         } finally {
             allowConnect.countDown();

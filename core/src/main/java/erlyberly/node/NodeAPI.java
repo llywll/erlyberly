@@ -83,6 +83,8 @@ public class NodeAPI {
     private static final OtpErlangAtom BET_SERVICES_MSG_ATOM = new OtpErlangAtom("add_locator");
 
     private static final OtpErlangAtom REX_ATOM = atom("rex");
+    /** RPC 失败标记：{badrpc, Reason} */
+    private static final OtpErlangAtom BADRPC_ATOM = new OtpErlangAtom("badrpc");
 
     public static final OtpErlangAtom OK_ATOM = atom("ok");
 
@@ -218,7 +220,8 @@ public class NodeAPI {
         }
     }
 
-    long connectionGeneration() {
+    /** 当前连接代数：每次建立/重连连接都会自增，用于外部检测自动重连。 */
+    public long connectionGeneration() {
         synchronized (stateLock) {
             return connectionGeneration;
         }
@@ -457,6 +460,15 @@ public class NodeAPI {
     }
 
     public void manuallyDisconnect() throws IOException, OtpErlangException {
+        manuallyDisconnect(true);
+    }
+
+    /**
+     * 手动断开。unloadRemoteHelper 为 false 时不卸载目标节点上的 erlyberly helper 模块——
+     * 该模块在目标节点是全局共享的，只要还有其他客户端（如本应用的另一个会话）连接着
+     * 同一目标节点，就不能随本会话断开而卸载，否则对方的 RPC 会因 undef 而失败。
+     */
+    public void manuallyDisconnect(boolean unloadRemoteHelper) throws IOException, OtpErlangException {
         Thread checkAlive;
         synchronized (stateLock) {
             if (closed) {
@@ -470,7 +482,9 @@ public class NodeAPI {
         try {
             stopAllTraces();
             removeErrorLoggerHandler();
-            unloadRemoteErlyberly();
+            if (unloadRemoteHelper) {
+                unloadRemoteErlyberly();
+            }
         } finally {
             disconnect();
         }
@@ -958,7 +972,7 @@ public class NodeAPI {
     public synchronized OtpErlangList requestFunctions() throws Exception {
         // 默认只返回已加载的模块，避免长时间等待
         sendRPC(ERLYBERLY, "module_functions", list(atom("loaded")));
-        return (OtpErlangList) receiveRPC();
+        return requireFunctionList(receiveRPC());
     }
 
     /**
@@ -967,7 +981,7 @@ public class NodeAPI {
      */
     public synchronized OtpErlangList requestFunctionsAll() throws Exception {
         sendRPC(ERLYBERLY, "module_functions", list(atom("all")));
-        return (OtpErlangList) receiveRPC(30000);
+        return requireFunctionList(receiveRPC(30000));
     }
 
     /**
@@ -975,7 +989,23 @@ public class NodeAPI {
      */
     public synchronized OtpErlangList requestFunctionsLoadedOnly() throws Exception {
         sendRPC(ERLYBERLY, "module_functions", list(atom("loaded")));
-        return (OtpErlangList) receiveRPC();
+        return requireFunctionList(receiveRPC());
+    }
+
+    /**
+     * 校验 module_functions 的 RPC 返回必须是函数列表。
+     * 远端 erlyberly helper 模块未加载（如被其他会话断开时卸载）时，
+     * RPC 会返回 {badrpc,{'EXIT',{undef,...}}} 元组——抛出可读异常而不是 ClassCastException。
+     */
+    private OtpErlangList requireFunctionList(OtpErlangObject obj) throws OtpErlangException {
+        if (obj instanceof OtpErlangList l) {
+            return l;
+        }
+        if (obj instanceof OtpErlangTuple t && t.arity() >= 2
+                && (BADRPC_ATOM.equals(t.elementAt(0)) || ERROR_ATOM.equals(t.elementAt(0)))) {
+            throw new OtpErlangException("远端 erlyberly helper 调用失败: " + obj);
+        }
+        throw new OtpErlangException("module_functions 返回了意外形状: " + obj);
     }
 
     public synchronized void startTrace(ModFunc mf, int maxQueueLen) throws Exception {

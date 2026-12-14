@@ -97,9 +97,48 @@ public class NodeSession {
         return sessionId;
     }
 
+    /** 注入 helper 卸载判定（SessionManager 装配时调用） */
+    public void setHelperUnloadGate(java.util.function.Supplier<Boolean> gate) {
+        this.helperUnloadGate = java.util.Objects.requireNonNull(gate);
+    }
+
+    /** 当前会话的目标节点名（未连接时为 null） */
+    public String remoteNodeName() {
+        try {
+            return nodeAPI.state().remoteNodeName();
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    /** 会话是否已关闭 */
+    public boolean isClosed() {
+        return closed;
+    }
+
+    /** 会话是否当前连接着目标节点 */
+    public boolean isConnected() {
+        try {
+            return nodeAPI.state().connected();
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    private boolean shouldUnloadHelper() {
+        try {
+            return Boolean.TRUE.equals(helperUnloadGate.get());
+        } catch (Exception e) {
+            return true; // 判定失败时按单会话语义处理（卸载），保持旧行为
+        }
+    }
+
     public void init() {
-        // 连接状态变化 → status 事件
-        nodeAPI.addStateListener(state -> publishStatus());
+        // 连接状态变化 → status 事件；同时检测自动重连并重启 remsh 控制台
+        nodeAPI.addStateListener(state -> {
+            restartShellIfStale();
+            publishStatus();
+        });
 
         // 崩溃报告 → crash_report 事件
         nodeAPI.setCrashReportListener(obj -> {
@@ -134,7 +173,8 @@ public class NodeSession {
             } catch (Exception ignored) {
             }
             try {
-                nodeAPI.disconnect();
+                // 最后清理：没有其他会话共享该目标节点时，顺带卸载远端 erlyberly helper
+                nodeAPI.manuallyDisconnect(shouldUnloadHelper());
             } catch (Exception ignored) {
             }
             try {
@@ -181,12 +221,13 @@ public class NodeSession {
             }
             shellStop();
             traceQueue.clear();
-            try {
-                nodeAPI.manuallyDisconnect();
-            } catch (Exception e) {
-                // 照搬原实现：手动断开时的关闭异常可以忽略
-            }
-            nodeAPI.disconnect();
+        try {
+            // 只在没有其他会话共享同一目标节点时卸载远端 helper（共享时卸载会让对方的 RPC 全部 undef）
+            nodeAPI.manuallyDisconnect(shouldUnloadHelper());
+        } catch (Exception e) {
+            // 照搬原实现：手动断开时的关闭异常可以忽略
+        }
+        nodeAPI.disconnect();
             publishStatus();
         }
     }
@@ -681,15 +722,167 @@ public class NodeSession {
     /** 客户端节点名唯一标记，shellStop 时 pkill 兜底清理 script 的 erl 子进程 */
     private volatile String shellProcTag;
     private volatile boolean shellProcRunning = false;
+
+    /**
+     * 断开时是否允许卸载目标节点上的 erlyberly helper 模块：由 SessionManager 注入，
+     * 存在其他会话连接同一目标节点时应返回 false（helper 在目标节点是全局共享的）。
+     */
+    private volatile java.util.function.Supplier<Boolean> helperUnloadGate = () -> true;
+    /** remsh 启动时的连接代数；主连接自动重连后代数变化说明旧 remsh 的 dist 已死，需重启 */
+    private volatile long shellGeneration = -1;
     /** 终端输出回放缓冲（页面刷新/重开后重放） */
     private final StringBuilder shellReplay = new StringBuilder();
     private static final int SHELL_REPLAY_MAX = 64 * 1024;
+    /**
+     * 浏览器 xterm 的列/行数（前端上报）。必须同步到 pty：Erlang 的 edlin 用 io:columns() 决定换行与
+     * 光标位置，pty 尺寸与真实渲染不一致时（script 默认 80x24），长行编辑/左右移动/^U 会让它按错误的
+     * 行数算光标（多发 \e[A 上移、按 80 列补空格），在宽终端上看就是提示符和残留文本错位、光标乱跳。
+     */
+    private volatile int shellCols = 0;
+    private volatile int shellRows = 0;
+    /** remsh 客户端所在 pty 的从设备路径（/dev/ttysNNN），运行时改窗口尺寸用 */
+    private volatile String shellTty;
 
     /** 启动 pty remsh 控制台（真实 shell 在 remsh 客户端进程内，经 pty 转发浏览器 IO） */
     public Map<String, Object> shellStart() throws Exception {
+        return shellStart(0, 0);
+    }
+
+    /** 启动（或附着到已有的）pty remsh 控制台，cols/rows 为浏览器终端尺寸，<=0 表示沿用上次/默认 */
+    public Map<String, Object> shellStart(int cols, int rows) throws Exception {
         synchronized (lifecycleLock) {
             ensureOpen();
-            return startShell();
+            boolean changed = false;
+            if (cols >= 20 && rows >= 5) {
+                changed = cols != shellCols || rows != shellRows;
+                shellCols = cols;
+                shellRows = rows;
+            }
+            Map<String, Object> r = startShell();
+            // 附着到已有 shell（连接时已自动启动，或页面刷新重放）时，pty 还是旧尺寸 → 补一次
+            String tty = shellTty;
+            if (changed && tty != null && shellProcRunning) {
+                try {
+                    applyTtySize(tty, shellCols, shellRows);
+                } catch (Exception e) {
+                    System.out.println("[shell] 同步终端尺寸失败: " + e.getMessage());
+                }
+            }
+            return r;
+        }
+    }
+
+    /**
+     * 浏览器终端尺寸变化 → 同步到 pty。尺寸没变直接返回；pty 还没就绪时只记住，
+     * 由 tty 发现线程在拿到设备路径后补上。
+     */
+    public void shellResize(int cols, int rows) {
+        if (cols < 20 || rows < 5) {
+            return;
+        }
+        boolean changed = cols != shellCols || rows != shellRows;
+        shellCols = cols;
+        shellRows = rows;
+        if (!changed) {
+            return;
+        }
+        String tty = shellTty;
+        if (tty == null || !shellProcRunning) {
+            System.out.println("[shell] 尺寸 " + cols + "x" + rows + " 暂存（pty 未就绪，tty=" + tty + "）");
+            return;
+        }
+        try {
+            applyTtySize(tty, cols, rows);
+            System.out.println("[shell] pty 尺寸 -> " + cols + "x" + rows + " (" + tty + ")");
+        } catch (Exception e) {
+            System.out.println("[shell] 同步终端尺寸失败: " + e.getMessage());
+        }
+    }
+
+    /** 用 stty 改 pty 窗口尺寸（macOS: -f，Linux: -F）。内核会顺带给 pty 前台进程组发 SIGWINCH */
+    private void applyTtySize(String tty, int cols, int rows) throws Exception {
+        String flag = System.getProperty("os.name", "").toLowerCase().contains("mac") ? "-f" : "-F";
+        Process p = new ProcessBuilder("stty", flag, tty, "cols", String.valueOf(cols), "rows", String.valueOf(rows))
+                .redirectErrorStream(true)
+                .start();
+        // 不读输出时管道可能写满导致子进程卡住：这里整段消费
+        String out = new String(p.getInputStream().readAllBytes(), java.nio.charset.StandardCharsets.UTF_8).trim();
+        if (!p.waitFor(2, TimeUnit.SECONDS)) {
+            p.destroyForcibly();
+            throw new IllegalStateException("stty " + tty + " 超时");
+        }
+        if (p.exitValue() != 0) {
+            throw new IllegalStateException("stty " + tty + " 失败: rc=" + p.exitValue() + " " + out);
+        }
+    }
+
+    /** 从临时文件里等出 pty 从设备路径（sh -c 里 tty > file），拿到后把最新尺寸再补一次 */
+    private void readShellTty(java.nio.file.Path ttyFile, String tag) {
+        try {
+            long deadline = System.currentTimeMillis() + 10_000;
+            String tty = null;
+            while (System.currentTimeMillis() < deadline) {
+                if (!tag.equals(shellProcTag) || !shellProcRunning) {
+                    return; // shell 已重启/停止，本次发现作废
+                }
+                if (java.nio.file.Files.exists(ttyFile)) {
+                    String c = java.nio.file.Files.readString(ttyFile, java.nio.charset.StandardCharsets.UTF_8).trim();
+                    if (c.startsWith("/dev/")) {
+                        tty = c;
+                        break;
+                    }
+                }
+                Thread.sleep(100);
+            }
+            if (tty == null || !tag.equals(shellProcTag)) {
+                return;
+            }
+            shellTty = tty;
+            // 启动参数里已经带了尺寸；等待期间若前端又改了尺寸，这里补一次
+            if (shellProcRunning && shellCols >= 20 && shellRows >= 5) {
+                try {
+                    applyTtySize(tty, shellCols, shellRows);
+                    System.out.println("[shell] pty 设备 " + tty + "，尺寸 " + shellCols + "x" + shellRows);
+                } catch (Exception ignored) {
+                }
+            }
+        } catch (Exception ignored) {
+        } finally {
+            try {
+                java.nio.file.Files.deleteIfExists(ttyFile);
+            } catch (Exception ignored) {
+            }
+        }
+    }
+
+    /**
+     * 主连接断线时由 NodeAPI 的 CheckAliveThread 自动重连（不经过 NodeSession.connect()），
+     * 旧 remsh 客户端与目标节点的 dist 连接已死，且 OTP 的 remsh 不会自动重连 → 控制台假死。
+     * 检测到连接代数变化且 shell 正在运行时，重启 remsh 控制台。
+     */
+    private void restartShellIfStale() {
+        if (closed) {
+            return;
+        }
+        long gen = nodeAPI.connectionGeneration();
+        if (gen == shellGeneration) {
+            return;
+        }
+        synchronized (lifecycleLock) {
+            if (closed || !nodeAPI.isConnected() || !shellProcRunning) {
+                return;
+            }
+            gen = nodeAPI.connectionGeneration();
+            if (gen == shellGeneration) {
+                return;
+            }
+            try {
+                System.out.println("[shell] 检测到主连接重连(代数 " + shellGeneration + " -> " + gen + ")，重启 remsh 控制台");
+                stopShell();
+                startShell();
+            } catch (Exception e) {
+                System.out.println("[shell] 重连后重启失败: " + e.getMessage());
+            }
         }
     }
 
@@ -717,34 +910,61 @@ public class NodeSession {
         boolean longName = remote.contains("@") && remote.substring(remote.indexOf('@') + 1).contains(".");
         String tag = "ebpty" + Long.toHexString(System.currentTimeMillis())
                 + "_" + Math.abs(sessionId.hashCode() % 997);
-        List<String> cmd = new ArrayList<>();
-        cmd.add("script");
-        cmd.add("-q");
-        cmd.add("/dev/null"); // typescript 弃用，输出走 script 的 stdout
-        cmd.add("erl");
+        // 浏览器终端尺寸（没上报过就退回 80x24，与 script 默认一致）
+        int cols = shellCols >= 20 ? shellCols : 80;
+        int rows = shellRows >= 5 ? shellRows : 24;
+        List<String> erlCmd = new ArrayList<>();
+        erlCmd.add("erl");
         if (longName) {
-            cmd.add("-name");
-            cmd.add(tag + "@127.0.0.1");
+            erlCmd.add("-name");
+            erlCmd.add(tag + "@127.0.0.1");
         } else {
-            cmd.add("-sname");
-            cmd.add(tag);
+            erlCmd.add("-sname");
+            erlCmd.add(tag);
         }
         // cookie 为空必须省略 -setcookie（-setcookie "" 会让 erl 秒退）
         String cookie = nodeAPI.getCookie();
         if (cookie != null && !cookie.isEmpty()) {
-            cmd.add("-setcookie");
-            cmd.add(cookie);
+            erlCmd.add("-setcookie");
+            erlCmd.add(cookie);
         }
-        cmd.add("-remsh");
-        cmd.add(remote);
+        erlCmd.add("-remsh");
+        erlCmd.add(remote);
+
+        // script 造 pty，sh 先把 pty 尺寸设成浏览器终端尺寸再 exec erl（erl 的 edlin 只认 pty 尺寸，
+        // env COLUMNS 无效），顺手把 pty 从设备路径写到临时文件供运行时 resize 用。
+        java.nio.file.Path ttyFile;
+        try {
+            ttyFile = java.nio.file.Files.createTempFile("ebpty", ".tty");
+        } catch (Exception e) {
+            throw new Exception("创建 pty 信息文件失败: " + e.getMessage(), e);
+        }
+        String wrapper = "stty cols " + cols + " rows " + rows + " 2>/dev/null; tty > '"
+                + ttyFile.toAbsolutePath() + "' 2>/dev/null; exec \"$@\"";
+        List<String> cmd = new ArrayList<>();
+        cmd.add("script");
+        cmd.add("-q");
+        cmd.add("/dev/null"); // typescript 弃用，输出走 script 的 stdout
+        cmd.add("sh");
+        cmd.add("-c");
+        cmd.add(wrapper);
+        cmd.add("ebsh"); // $0
+        cmd.addAll(erlCmd); // $@
 
         shellProc = new ProcessBuilder(cmd).start();
         shellStdin = shellProc.getOutputStream();
         shellProcTag = tag;
+        shellTty = null;
         synchronized (shellReplay) {
             shellReplay.setLength(0);
         }
         shellProcRunning = true;
+        // 记录启动时的连接代数：此后若代数变化（自动重连），restartShellIfStale 会重启 shell
+        shellGeneration = nodeAPI.connectionGeneration();
+
+        Thread ttyT = new Thread(() -> readShellTty(ttyFile, tag), "shelltty-" + sessionId);
+        ttyT.setDaemon(true);
+        ttyT.start();
 
         // 本机 -name 交互节点 user_drv 启动极慢（banner 可达 30~40 秒），提前告知前端
         publish("shell_out", "— 正在启动 remsh 真终端（本机交互节点启动较慢，提示符出现约需 30~40 秒）—\n");
@@ -835,6 +1055,7 @@ public class NodeSession {
             shellProcTag = null;
         }
         shellStdin = null;
+        shellTty = null;
         publish("shell_exit", Map.of("reason", "stopped"));
     }
 

@@ -4,6 +4,7 @@ import com.erlyberly.web.node.NodeSession;
 import com.erlyberly.web.node.SessionContextHolder;
 import com.erlyberly.web.node.SessionManager;
 import com.erlyberly.web.util.OtpJson;
+import com.erlyberly.web.ws.WsBroker;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
 
@@ -19,9 +20,11 @@ import java.util.Map;
 public class ApiController {
 
     private final SessionManager sessionManager;
+    private final WsBroker wsBroker;
 
-    public ApiController(SessionManager sessionManager) {
+    public ApiController(SessionManager sessionManager, WsBroker wsBroker) {
         this.sessionManager = sessionManager;
+        this.wsBroker = wsBroker;
     }
 
     /** 当前请求所属的连接会话（由 SessionContextFilter 解析 ?session= / X-Session-Id） */
@@ -65,6 +68,15 @@ public class ApiController {
     @GetMapping("/status")
     public Map<String, Object> status() {
         return node().status();
+    }
+
+    /**
+     * 会话占用探测：该会话是否有活跃 WebSocket 连接。
+     * 前端新窗口用它识别“继承来的会话 id 已被别的窗口占用”（旧版页面不响应 BroadcastChannel 认领时的兜底）。
+     */
+    @GetMapping("/session/live")
+    public Map<String, Object> sessionLive() {
+        return Map.of("live", wsBroker.hasLiveConnection(SessionContextHolder.current()));
     }
 
     // ---------- 进程 ----------
@@ -230,9 +242,23 @@ public class ApiController {
     public record ShellEvalRequest(String input) {
     }
 
+    /** 浏览器 xterm 的尺寸（cols 列 / rows 行），用于把 pty 窗口尺寸设成与前端一致 */
+    public record ShellSizeRequest(Integer cols, Integer rows) {
+    }
+
     @PostMapping("/shell/start")
-    public Map<String, Object> shellStart() throws Exception {
-        return node().shellStart();
+    public Map<String, Object> shellStart(@RequestBody(required = false) ShellSizeRequest size) throws Exception {
+        int cols = size == null || size.cols() == null ? 0 : size.cols();
+        int rows = size == null || size.rows() == null ? 0 : size.rows();
+        return node().shellStart(cols, rows);
+    }
+
+    /** 终端尺寸变化（窗口/分栏拖动）→ 同步 pty，否则 Erlang shell 的光标位置按旧宽度计算会错位 */
+    @PostMapping("/shell/resize")
+    public Map<String, Object> shellResize(@RequestBody ShellSizeRequest size) {
+        node().shellResize(size == null || size.cols() == null ? 0 : size.cols(),
+                size == null || size.rows() == null ? 0 : size.rows());
+        return Map.of("ok", true);
     }
 
     /** 提交一行输入（输出经 WS shell_out 流式返回） */

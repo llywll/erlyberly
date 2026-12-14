@@ -1,17 +1,94 @@
 import axios from 'axios'
 
 /**
- * 每个浏览器标签页一个独立的连接会话（sessionStorage 按标签隔离），
- * 支持多开：不同标签可以连接不同节点互不干扰。
+ * 每个浏览器窗口/标签一个独立的连接会话（sessionStorage 按标签隔离，刷新保留）。
+ * 支持多开：不同窗口可以连接不同节点互不干扰。
+ *
+ * 注意两种浏览器规范行为会导致“新窗口拿到旧 sid”：
+ * 1. 从 erlyberly 页面打开的新窗口（window.open / target=_blank / 中键新开，即辅助
+ *    浏览上下文）会复制 opener 的 sessionStorage —— Chrome/Safari/Edge 均如此；
+ * 2. 浏览器的“复制标签页”同样复制 sessionStorage。
+ * 因此：有 opener 时强制生成新 sid；继承来的 sid 额外用 BroadcastChannel 做占用
+ * 校验（存活窗口应答 taken），被占用则换新，避免多窗口共用同一连接会话。
  */
 const SID_KEY = 'erlyberly-session-id'
-let sessionId: string = sessionStorage.getItem(SID_KEY) ?? ''
-if (!sessionId) {
-  sessionId =
-    typeof crypto !== 'undefined' && 'randomUUID' in crypto
-      ? crypto.randomUUID().slice(0, 8)
-      : Math.random().toString(36).slice(2, 10)
+const SID_CHANNEL = 'erlyberly-session-claim'
+
+function newSid(): string {
+  return typeof crypto !== 'undefined' && 'randomUUID' in crypto
+    ? crypto.randomUUID().slice(0, 8)
+    : Math.random().toString(36).slice(2, 10)
+}
+
+let sessionId = ''
+
+/** 占用校验：存活窗口持有该 sid 时会在 150ms 内应答 taken */
+function claimIsTaken(sid: string): Promise<boolean> {
+  return new Promise(resolve => {
+    let ch: BroadcastChannel
+    try {
+      ch = new BroadcastChannel(SID_CHANNEL)
+    } catch {
+      resolve(false)
+      return
+    }
+    let done = false
+    const finish = (taken: boolean) => {
+      if (done) return
+      done = true
+      try { ch.close() } catch { /* ignore */ }
+      resolve(taken)
+    }
+    ch.onmessage = ev => {
+      const msg = ev.data as { type?: string; sid?: string } | null
+      if (msg?.type === 'taken' && msg.sid === sid) finish(true)
+    }
+    try {
+      ch.postMessage({ type: 'claim', sid })
+    } catch {
+      finish(false)
+      return
+    }
+    window.setTimeout(() => finish(false), 150)
+  })
+}
+
+/** 服务端兜底：该 sid 是否有活跃 WS 连接（旧版页面不响应 BroadcastChannel 认领时仍能识别占用）。
+ * 两段式确认：首次报 live 时隔 350ms 复查——同页刷新时旧 WS 正在关闭，要等它真正断开，避免误判成占用 */
+async function sessionLiveOnServer(sid: string): Promise<boolean> {
+  const live = () =>
+    fetch(`/api/session/live?session=${encodeURIComponent(sid)}`)
+      .then(r => r.json())
+      .then(d => !!d?.live)
+      .catch(() => false)
+  if (!(await live())) return false
+  await new Promise(r => setTimeout(r, 350))
+  return live()
+}
+
+/** 应用挂载前调用一次：确定本窗口的会话 id，之后所有请求与 WS 都使用它 */
+export async function ensureSession(): Promise<string> {
+  if (sessionId) return sessionId
+  let sid = window.opener ? '' : (sessionStorage.getItem(SID_KEY) ?? '')
+  if (sid) {
+    const [bcTaken, live] = await Promise.all([claimIsTaken(sid), sessionLiveOnServer(sid)])
+    if (bcTaken || live) {
+      sid = ''
+    }
+  }
+  sessionId = sid || newSid()
   sessionStorage.setItem(SID_KEY, sessionId)
+  // 常驻应答：其他新窗口认领相同 sid 时告知已被占用
+  try {
+    const responder = new BroadcastChannel(SID_CHANNEL)
+    responder.onmessage = ev => {
+      const msg = ev.data as { type?: string; sid?: string } | null
+      if (msg?.type === 'claim' && msg.sid === sessionId) {
+        responder.postMessage({ type: 'taken', sid: sessionId })
+      }
+    }
+  } catch { /* BroadcastChannel 不可用时跳过校验 */ }
+  return sessionId
 }
 
 const http = axios.create({ baseURL: '/api', timeout: 45000 })
@@ -62,7 +139,10 @@ export const api = {
   crashReports: () => http.get('/crash-reports').then(r => r.data),
   clearCrashReports: () => http.delete('/crash-reports').then(r => r.data),
   preferences: () => http.get('/preferences').then(r => r.data),
-  shellStart: () => http.post('/shell/start', {}, { timeout: 60000 }).then(r => r.data),
+  shellStart: (cols?: number, rows?: number) =>
+    http.post('/shell/start', { cols, rows }, { timeout: 60000 }).then(r => r.data),
+  /** 终端尺寸变化 → 同步后端 pty 窗口尺寸（Erlang shell 按这个宽度算光标，不同步会错位） */
+  shellResize: (cols: number, rows: number) => http.post('/shell/resize', { cols, rows }).then(r => r.data),
   shellEval: (input: string) => http.post('/shell/eval', { input }).then(r => r.data),
   shellStop: () => http.post('/shell/stop').then(r => r.data),
   setPreference: (key: string, value: unknown) => http.put('/preferences', { key, value }).then(r => r.data)

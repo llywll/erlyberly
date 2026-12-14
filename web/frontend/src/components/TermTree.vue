@@ -90,15 +90,21 @@ function toggle() {
 
     <!-- 容器 -->
     <template v-if="isContainer(node.t) && node.c && node.c.length">
-      <!-- 折叠：单行摘要 -->
+      <!-- 折叠：单行摘要（整行可点击展开，不只是小箭头） -->
       <span
         v-if="!effectiveExpanded"
         :style="selfMatch ? 'background: #ffe58f; border-radius: 4px' : ''"
-        style="color: var(--eb-text-secondary)"
+        style="color: var(--eb-text-secondary); cursor: pointer; user-select: none"
+        title="点击展开/收起"
+        @click="toggle"
       >{{ headerText(node) }}</span>
-      <!-- 展开：首行开括号，子项缩进，末行闭括号 -->
+      <!-- 展开：首行开括号，子项缩进，末行闭括号（点击括号收起） -->
       <template v-else>
-        <span style="color: var(--eb-text-secondary)">{{ openBracket(node.t) }}</span>
+        <span
+          style="color: var(--eb-text-secondary); cursor: pointer; user-select: none"
+          title="点击展开/收起"
+          @click="toggle"
+        >{{ openBracket(node.t) }}</span>
         <div class="eb-term-children">
           <div v-for="(child, i) in node.c" :key="i">
             <!-- map: k/v2，k 与 v 行内 -->
@@ -112,7 +118,11 @@ function toggle() {
             <TermTree v-else :node="child" :search="search" />
           </div>
         </div>
-        <span style="color: var(--eb-text-secondary); margin-left: 14px">{{ closeBracket(node.t) }}</span>
+        <span
+          style="color: var(--eb-text-secondary); margin-left: 14px; cursor: pointer; user-select: none"
+          title="点击展开/收起"
+          @click="toggle"
+        >{{ closeBracket(node.t) }}</span>
       </template>
     </template>
     <!-- 空容器：单行显示 -->

@@ -3,6 +3,7 @@ package com.erlyberly.web.api;
 import com.erlyberly.web.node.NodeSession;
 import com.erlyberly.web.node.SessionContextHolder;
 import com.erlyberly.web.node.SessionManager;
+import com.erlyberly.web.ws.WsBroker;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -13,6 +14,7 @@ import org.springframework.test.web.servlet.setup.MockMvcBuilders;
 import java.util.List;
 import java.util.Map;
 
+import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
@@ -63,9 +65,9 @@ class ApiControllerTest {
         when(session.abstractCode("sample")).thenReturn("abstract source");
         when(session.crashReports()).thenReturn(List.of(Map.of("pid", "<0.1.0>")));
         when(session.preferences()).thenReturn(Map.of("cookieName", "COOKIE"));
-        when(session.shellStart()).thenReturn(Map.of("ok", true, "running", true));
+        when(session.shellStart(anyInt(), anyInt())).thenReturn(Map.of("ok", true, "running", true));
         when(session.toggleSuspended()).thenReturn(true);
-        mvc = MockMvcBuilders.standaloneSetup(new ApiController(sessionManager)).build();
+        mvc = MockMvcBuilders.standaloneSetup(new ApiController(sessionManager, mock(WsBroker.class))).build();
         SessionContextHolder.set(SessionManager.DEFAULT_SESSION);
     }
 
@@ -291,6 +293,22 @@ class ApiControllerTest {
         mvc.perform(post("/api/shell/start"))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.running").value(true));
+        // 浏览器终端尺寸随 start 一起下发：pty 尺寸必须跟 xterm 一致，否则 Erlang 光标位置错乱
+        mvc.perform(post("/api/shell/start")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"cols":132,"rows":40}
+                                """))
+                .andExpect(status().isOk());
+        verify(session).shellStart(132, 40);
+        mvc.perform(post("/api/shell/resize")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"cols":100,"rows":30}
+                                """))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.ok").value(true));
+        verify(session).shellResize(100, 30);
         mvc.perform(post("/api/shell/eval")
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("""
